@@ -1,0 +1,130 @@
+requirements.txt
+aiogram==3.4.1
+aiosqlite
+render.yaml
+services:
+  - type: web
+    name: printer-bot
+    env: python
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python main.py"
+main.py
+import asyncio
+import aiosqlite
+import os
+from datetime import datetime
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import Message, CallbackQuery
+from aiogram.filters import CommandStart
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID"))
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+
+DB = "database.db"
+
+async def init_db():
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            full_name TEXT,
+            printer TEXT,
+            cartridge TEXT,
+            qty INTEGER,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT
+        )
+        """)
+        await db.commit()
+
+@dp.message(CommandStart())
+async def start(message: Message):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🖨 Zapravka berish", callback_data="new")
+    if message.from_user.id == ADMIN_ID:
+        kb.button(text="📊 Hisobot", callback_data="report")
+    kb.adjust(1)
+    await message.answer("Kerakli bo‘limni tanlang:", reply_markup=kb.as_markup())
+
+@dp.callback_query(F.data == "new")
+async def new_request(callback: CallbackQuery):
+    await callback.message.answer("Printer modelini yozing:")
+    dp.user_data = {callback.from_user.id: {"step": "printer"}}
+
+@dp.message()
+async def handle_message(message: Message):
+    user_id = message.from_user.id
+    if not hasattr(dp, "user_data") or user_id not in dp.user_data:
+        return
+
+    data = dp.user_data[user_id]
+
+    if data["step"] == "printer":
+        data["printer"] = message.text
+        data["step"] = "cartridge"
+        await message.answer("Katridj modelini yozing:")
+        return
+
+    if data["step"] == "cartridge":
+        data["cartridge"] = message.text
+        data["step"] = "qty"
+        await message.answer("Nechta dona?")
+        return
+
+    if data["step"] == "qty":
+        async with aiosqlite.connect(DB) as db:
+            await db.execute("""
+                INSERT INTO requests (user_id, full_name, printer, cartridge, qty, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                user_id,
+                message.from_user.full_name,
+                data["printer"],
+                data["cartridge"],
+                int(message.text),
+                datetime.now().strftime("%Y-%m-%d %H:%M")
+            ))
+            await db.commit()
+
+        await message.answer("✅ Zayavka yuborildi")
+        await bot.send_message(
+            ADMIN_ID,
+            f"🆕 Yangi zapravka\n\n"
+            f"👤 {message.from_user.full_name}\n"
+            f"🖨 {data['printer']}\n"
+            f"🎯 {data['cartridge']}\n"
+            f"🔢 {message.text} ta"
+        )
+
+        del dp.user_data[user_id]
+
+@dp.callback_query(F.data == "report")
+async def report(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+
+    async with aiosqlite.connect(DB) as db:
+        async with db.execute("""
+            SELECT cartridge, SUM(qty)
+            FROM requests
+            WHERE strftime('%m', created_at)=strftime('%m','now')
+            GROUP BY cartridge
+        """) as cursor:
+            rows = await cursor.fetchall()
+
+    text = "📊 Oylik hisobot:\n\n"
+    for r in rows:
+        text += f"{r[0]}: {r[1]} ta\n"
+
+    await callback.message.answer(text)
+
+async def main():
+    await init_db()
+    await dp.start_polling(bot)
+
+asyncio.run(main())
